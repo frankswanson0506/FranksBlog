@@ -27,6 +27,7 @@ function goBack() {
     <h2>{{ article.title }}</h2>
     <p>{{ article.content }}</p>
     <button @click="goBack">返回列表</button>
+    <button @click="router.push(`/edit/${article.id}`)">编辑</button>
   </div>
 </template>
 
