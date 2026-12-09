@@ -19,4 +19,10 @@ public class ApiExceptionAdvice {
         String msg = ex.getMessage() == null ? "AI request failed" : ex.getMessage();
         return Result.fail(ex.getCode(), msg);
     }
+
+    @ExceptionHandler(IllegalArgumentException.class)
+    public Result<Void> badRequest(IllegalArgumentException ex) {
+        String msg = ex.getMessage() == null ? "invalid request" : ex.getMessage();
+        return Result.fail(400, msg);
+    }
 }

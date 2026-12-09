@@ -1,6 +1,7 @@
 <template>
   <header class="shell-nav">
     <router-link to="/">文章列表</router-link>
+    <router-link to="/experience">岁月足迹</router-link>
     <router-link to="/create" class="create-btn">写新文章</router-link>
   </header>
   <main>
