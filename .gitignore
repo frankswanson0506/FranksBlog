@@ -31,3 +31,7 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### Local secrets (Week12 LLM key) ###
+application-local.properties
+
