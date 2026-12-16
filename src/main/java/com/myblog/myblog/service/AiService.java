@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
@@ -17,13 +18,19 @@ import org.springframework.web.client.RestTemplate;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.function.Consumer;
 
 /**
- * MyBlog 的第一位"会想的员工"：和 ArticleService 同级同规矩——
+ * MyBlog 的"会想的员工"：和 ArticleService 同级同规矩——
  * 从数据库取真文章、用 system+user 双信纸问 LLM、出错诚实抛异常。
+ * Week13：同一颗大脑，新增逐 chunk 的流式交付（stream=true）。
  */
 @Service
 public class AiService {
@@ -44,29 +51,23 @@ public class AiService {
         this.rest = new RestTemplate(factory);
     }
 
-    /** 默认摘要（Level 1 路径）：几句话、中性语气。 */
-    public String summarize(Long articleId) {
-        return summarize(articleId, null, null);
-    }
+    /** 一次校验后的提问：system + user + 需要的 articleId 都已确认。 */
+    private record Prepared(Long articleId, String system, String user) { }
 
-    /** Level 3：长度/风格选项只从白名单取值，重塑 system prompt，不接受自由文本。 */
-    public String summarize(Long articleId, String length, String style) {
+    /** 公共的取文章 / 边界 / 白名单 / key 校验——非流与流两条路共用，规矩一致。 */
+    private Prepared prepare(Long articleId, String length, String style) {
         if (articleId == null) {
             throw new AiException(400, "articleId is required");
         }
-
-        // ① 从数据库加载耐久的真文章 —— 不是前端送来的文本
         Article article = articleService.findById(articleId)
                 .orElseThrow(() -> new NoSuchElementException("Article not found"));
 
         String content = article.getContent();
         if (content == null || content.trim().length() < 15) {
-            // 边界案例：空/近空内容要诚实失败，不让模型流利地编造
             throw new AiException(400, "Nothing to summarize: article content is empty or too short");
         }
         content = content.trim();
 
-        // Level 3 护栏先校验：不接受自由文本，防 prompt 注入
         String lengthPhrase = switch (length == null ? "normal" : length) {
             case "short" -> "in 1-2 short sentences";
             case "normal" -> "in a few sentences";
@@ -87,22 +88,25 @@ public class AiService {
             throw new AiException(503, "AI base URL is not configured on the server");
         }
 
-        // ② 双信纸：system 定角色，user 装材料（只用原文，不编事实）
         String system = "You are MyBlog's writing helper. Summarize " + lengthPhrase
                 + " in a " + stylePhrase + " tone. "
                 + "Use only the given content; do not invent facts.";
         String user = "Title: " + article.getTitle() + "\nContent: " + content;
 
-        // 调试顺序本周升级为：what was sent → what came back → then the UI。
-        // 只记录 prompt 形状与长度，绝不记录 key。
-        log.info("AI request: articleId={}, model={}, length={}, style={}, system={}, userChars={}",
-                articleId, llm.getModel(), lengthPhrase, stylePhrase, system, user.length());
+        log.info("AI request prepared: articleId={}, model={}, system={}, userChars={}",
+                articleId, llm.getModel(), system, user.length());
+        return new Prepared(articleId, system, user);
+    }
 
-        Map<String, Object> request = Map.of(
-                "model", llm.getModel(),
-                "messages", List.of(
-                        Map.of("role", "system", "content", system),
-                        Map.of("role", "user", "content", user)));
+    /** Week12 非流式路径（保留为对照组 / 回退）。 */
+    public String summarize(Long articleId) {
+        return summarize(articleId, null, null);
+    }
+
+    /** Week12 非流式路径 + Level3 白名单选项。 */
+    public String summarize(Long articleId, String length, String style) {
+        Prepared p = prepare(articleId, length, style);
+        Map<String, Object> request = requestBody(p, false);
 
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
@@ -119,7 +123,7 @@ public class AiService {
             if (summary.isBlank()) {
                 throw new AiException(502, "AI returned an empty summary");
             }
-            log.info("AI response: articleId={}, summaryChars={}", articleId, summary.length());
+            log.info("AI response: articleId={}, summaryChars={}", p.articleId(), summary.length());
             return summary.trim();
         } catch (HttpClientErrorException.Unauthorized e) {
             throw new AiException(502, "AI key invalid or missing (401 from provider)");
@@ -132,5 +136,96 @@ public class AiService {
         } catch (Exception e) {
             throw new AiException(502, "AI request failed: " + e.getMessage());
         }
+    }
+
+    /**
+     * Week13 流式路径：stream=true，逐行读 SSE，每来一个增量 piece 就立刻交给 onText。
+     * 定义性规则：绝不先收集完整答案再一次性 push（那是 buffering costume）。
+     */
+    public void streamSummarize(Long articleId, String length, String style, Consumer<String> onText) {
+        Prepared p = prepare(articleId, length, style);
+        Map<String, Object> request = requestBody(p, true);
+        String json;
+        try {
+            json = mapper.writeValueAsString(request);
+        } catch (Exception e) {
+            throw new AiException(502, "Failed to build AI request: " + e.getMessage());
+        }
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.setAccept(List.of(MediaType.TEXT_EVENT_STREAM));
+        headers.setBearerAuth(llm.getApiKey());
+
+        log.info("AI stream open: articleId={}, model={}, system={}, userChars={}",
+                p.articleId(), llm.getModel(), p.system(), p.user().length());
+
+        try {
+            rest.execute(llm.getBaseUrl().replaceAll("/$", "") + "/chat/completions",
+                    HttpMethod.POST,
+                    req -> {
+                        req.getHeaders().putAll(headers);
+                        req.getBody().write(json.getBytes(StandardCharsets.UTF_8));
+                    },
+                    response -> {
+                        int chunks = 0;
+                        try (BufferedReader reader = new BufferedReader(
+                                new InputStreamReader(response.getBody(), StandardCharsets.UTF_8))) {
+                            String line;
+                            while ((line = reader.readLine()) != null) {
+                                line = line.trim();
+                                if (line.isEmpty() || !line.startsWith("data:")) {
+                                    continue;
+                                }
+                                String data = line.substring(5).trim();
+                                if ("[DONE]".equals(data)) {
+                                    break;
+                                }
+                                JsonNode node = mapper.readTree(data);
+                                String piece = extractPiece(node);
+                                if (!piece.isEmpty()) {
+                                    chunks++;
+                                    onText.accept(piece); // 立即交付，不缓存
+                                }
+                            }
+                        }
+                        log.info("AI stream closed: articleId={}, chunks={}", p.articleId(), chunks);
+                        return null;
+                    });
+        } catch (HttpClientErrorException.Unauthorized e) {
+            throw new AiException(502, "AI key invalid or missing (401 from provider)");
+        } catch (HttpClientErrorException e) {
+            throw new AiException(502, "AI provider rejected the request: HTTP " + e.getStatusCode().value());
+        } catch (ResourceAccessException e) {
+            throw new AiException(504, "AI request timed out or network unreachable");
+        } catch (AiException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new AiException(502, "AI stream failed: " + e.getMessage());
+        }
+    }
+
+    private Map<String, Object> requestBody(Prepared p, boolean stream) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("model", llm.getModel());
+        body.put("stream", stream);
+        body.put("messages", List.of(
+                Map.of("role", "system", "content", p.system()),
+                Map.of("role", "user", "content", p.user())));
+        return body;
+    }
+
+    /** provider-flexible：delta.content / delta.text / message.content 都认。 */
+    private String extractPiece(JsonNode node) {
+        JsonNode choice = node.path("choices").path(0);
+        JsonNode delta = choice.path("delta");
+        String piece = delta.path("content").asText("");
+        if (piece.isEmpty()) {
+            piece = delta.path("text").asText("");
+        }
+        if (piece.isEmpty()) {
+            piece = choice.path("message").path("content").asText("");
+        }
+        return piece;
     }
 }
