@@ -98,6 +98,48 @@ public class AiService {
         return new Prepared(articleId, system, user);
     }
 
+    /** 通用非流式对话：Week14 RAG 复用同一条后端代理链与 key hygiene。 */
+    public String chat(String system, String user) {
+        if (llm.getApiKey() == null || llm.getApiKey().isBlank()) {
+            throw new AiException(503, "AI key is not configured on the server");
+        }
+        if (llm.getBaseUrl() == null || llm.getBaseUrl().isBlank()) {
+            throw new AiException(503, "AI base URL is not configured on the server");
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("model", llm.getModel());
+        body.put("stream", false);
+        body.put("messages", List.of(
+                Map.of("role", "system", "content", system),
+                Map.of("role", "user", "content", user)));
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.setBearerAuth(llm.getApiKey());
+
+        try {
+            ResponseEntity<String> resp = rest.postForEntity(
+                    llm.getBaseUrl().replaceAll("/$", "") + "/chat/completions",
+                    new HttpEntity<>(body, headers), String.class);
+            JsonNode root = mapper.readTree(resp.getBody());
+            String answer = root.path("choices").path(0).path("message").path("content").asText("");
+            if (answer.isBlank()) {
+                throw new AiException(502, "AI returned an empty answer");
+            }
+            return answer.trim();
+        } catch (HttpClientErrorException.Unauthorized e) {
+            throw new AiException(502, "AI key invalid or missing (401 from provider)");
+        } catch (HttpClientErrorException e) {
+            throw new AiException(502, "AI provider rejected the request: HTTP " + e.getStatusCode().value());
+        } catch (ResourceAccessException e) {
+            throw new AiException(504, "AI request timed out or network unreachable");
+        } catch (AiException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new AiException(502, "AI request failed: " + e.getMessage());
+        }
+    }
+
     /** Week12 非流式路径（保留为对照组 / 回退）。 */
     public String summarize(Long articleId) {
         return summarize(articleId, null, null);

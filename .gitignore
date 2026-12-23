@@ -35,3 +35,6 @@ build/
 ### Local secrets (Week12 LLM key) ###
 application-local.properties
 
+### Week14 local vector store ###
+data/
+
